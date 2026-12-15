@@ -1,0 +1,111 @@
+<?php
+if (PHP_SAPI !== 'cli') { http_response_code(403); exit; }
+define('ABSPATH', __DIR__.'/');
+function add_action(...$args) {} function register_deactivation_hook(...$args) {}
+function get_option($key, $default = false) { return $GLOBALS['options'][$key] ?? $default; }
+function update_option($key, $value, ...$args) { $GLOBALS['options'][$key] = $value; }
+function post_type_exists($type) { return $type === 'wpcf7_contact_form' && $GLOBALS['forms_available']; }
+function get_posts($args) { return array(11, 22); }
+function current_user_can($cap) { return $cap === 'manage_options' && $GLOBALS['admin']; }
+function esc_html($text) { return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8'); }
+function esc_attr($text) { return esc_html($text); }
+function esc_url($text) { return esc_html($text); }
+function settings_errors() {}
+function settings_fields($group) {}
+function submit_button($title = '', $mode = '') {}
+function admin_url($path) { return 'https://test.invalid/wp-admin/'.$path; }
+function wp_nonce_field($action) { echo '<input name="_wpnonce" value="fixture">'; }
+function checked($actual, $expected, $echo) { return $actual === $expected ? ' checked="checked"' : ''; }
+function get_post($id) { return (object) array('post_type'=>'wpcf7_contact_form','post_title'=>'宅配 <'.$id.'>'); }
+function check_admin_referer($action) { if (($GLOBALS['nonce'] ?? false) !== true) { throw new RuntimeException('nonce'); } }
+function wp_die($message, $title, $args) { throw new RuntimeException($message, $args['response']); }
+function wp_safe_redirect($url) { throw new RuntimeException('redirect', 302); }
+function add_query_arg($key, $value, $url) { return $url.'&'.$key.'='.$value; }
+function add_settings_error(...$args) { $GLOBALS['invalid'] = true; }
+function apply_filters($key, $value) { return $value; }
+function current_datetime() { return new DateTimeImmutable('2026-11-01 12:00:00', new DateTimeZone('Asia/Tokyo')); }
+function current_time($format) { return '2026-11-01 12:00:00'; }
+function cfdb7_before_send_mail() {}
+function wp_cache_delete(...$args) {}
+function wp_salt($scheme) { return 'test-only-secret'; }
+define('ARRAY_A', 'ARRAY_A');
+class TestDB {
+    public $prefix = 'wp_'; public $last_error = ''; public $deletes = 0; public $lock = 1; public $rows = array();
+    function prepare($sql, ...$args) { return $sql; }
+    function get_var($sql) { return $this->lock; }
+    function get_results(...$args) { return $this->rows; }
+    function query($sql) { $this->deletes++; return 1; }
+}
+require dirname(__DIR__).'/cfdb7-retention.php';
+function check($ok, $message) { if (!$ok) { throw new RuntimeException($message); } echo "PASS $message\n"; }
+$options = array('home'=>'https://test.invalid'); $wpdb = new TestDB();
+foreach (array(0, '', -1, '1.5', 'abc', array(1), 36501) as $days) {
+    $options[CFDB7_Retention::OPTION] = $days; CFDB7_Retention::run();
+}
+check($wpdb->deletes === 0, 'disabled and invalid retention never delete');
+$options[CFDB7_Retention::OPTION] = 3; CFDB7_Retention::run();
+check($wpdb->deletes === 0, 'three days alone never enables retention');
+check(CFDB7_Retention::sanitize('bad') === 3 && CFDB7_Retention::sanitize('30') === 3, 'invalid value retains supported setting');
+$row = array('form_id'=>'1','form_post_id'=>'2','form_value'=>base64_encode(serialize(array('test'=>array("日本語", "a\0b")))),'form_date'=>'2025-01-01 00:00:00');
+function stream_for($row, $footer = true, $site = 'https://test.invalid') {
+    $f = tmpfile();
+    $text = json_encode(array('format'=>'cfdb7-backup','version'=>2,'site'=>$site,'table'=>'wp_db7_forms'))."\n".json_encode($row)."\n";
+    fwrite($f, $text);
+    if ($footer) { fwrite($f, json_encode(array('count'=>1,'sha256'=>hash_hmac('sha256',$text,wp_salt('auth'))))."\n"); }
+    rewind($f); return $f;
+}
+$f = stream_for($row); $rows = iterator_to_array(CFDB7_Backup::rows($f,'wp_db7_forms')); fclose($f);
+check($rows[0]['form_value'] === base64_decode($row['form_value']), 'serialized values preserve bytes');
+foreach (array('truncated','other-site','duplicate','checksum') as $case) {
+    $bad = $row;
+    $f=stream_for($bad, $case!=='truncated', $case==='other-site'?'https://other.invalid':'https://test.invalid');
+    if ($case==='duplicate') { fseek($f,0,SEEK_END); fwrite($f,json_encode($row)."\n"); }
+    if ($case==='checksum') { fseek($f,-6,SEEK_END); fwrite($f,'ffff'); }
+    $rejected=false;
+    try { iterator_to_array(CFDB7_Backup::rows($f,'wp_db7_forms')); } catch (RuntimeException $e) { $rejected=true; }
+    fclose($f); check($rejected, $case.' rejected');
+}
+
+foreach (array('a:1:{broken', 'O:8:"stdClass":0:{}') as $legacy) {
+    $old=$row; $old['form_value']=base64_encode($legacy);
+    $f=stream_for($old);$decoded=iterator_to_array(CFDB7_Backup::rows($f,'wp_db7_forms'));fclose($f);
+    check($decoded[0]['form_value']===$legacy,'signed legacy bytes preserved without deserialization');
+}
+
+$admin = true;
+$nonce = true;
+$forms_available = true;
+check(CFDB7_Retention::selected_forms() === array(), 'missing scope never authorizes cleanup');
+$_SERVER['REQUEST_METHOD'] = 'POST';
+function save_forms_fixture($post, $code) {
+    $_POST = $post;
+    try { CFDB7_Retention::save_forms(); }
+    catch (RuntimeException $error) { return $error->getCode() === $code; }
+    return false;
+}
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('22')),302), 'save handler persists a supported subset');
+check(CFDB7_Retention::selected_forms() === array(22), 'settings read-back preserves only the selected form');
+ob_start(); CFDB7_Retention::page(); $html=ob_get_clean();
+check(strpos($html,'value="22" checked="checked"') !== false
+    && strpos($html,'value="11" checked="checked"') === false
+    && strpos($html,'宅配 &lt;22&gt;') !== false, 'admin screen renders correct checks and escapes titles');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('99')),400)
+    && CFDB7_Retention::selected_forms() === array(22), 'unapproved form is rejected without changing saved selection');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11 OR 1=1')),400), 'malformed ID is rejected');
+$nonce=false;
+check(save_forms_fixture(array('forms_present'=>'1'),0), 'missing nonce does not change selection');
+$nonce=true;
+$admin=false;
+check(save_forms_fixture(array('forms_present'=>'1'),403), 'non-admin cannot save');
+$admin=true;
+$wpdb->lock=0;
+check(save_forms_fixture(array('forms_present'=>'1'),409)
+    && CFDB7_Retention::selected_forms() === array(22), 'concurrent cleanup or restore blocks saving');
+$wpdb->lock=1;
+check(save_forms_fixture(array('forms_present'=>'1'),302)
+    && CFDB7_Retention::selected_forms() === array(), 'empty selection saves and never falls back to legacy');
+$options[CFDB7_Retention::FORM_OPTION] = array(99);
+check(CFDB7_Retention::selected_forms() === array(), 'malformed stored scope stops deletion');
+$forms_available = false;
+unset($options[CFDB7_Retention::FORM_OPTION]);
+check(CFDB7_Retention::selected_forms() === array(), 'missing Contact Form 7 post type stops deletion');
