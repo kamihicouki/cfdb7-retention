@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: CFDB7 Retention
- * Description: CFDB7の保存期間と復元用データのエクスポート・インポートを管理します。
- * Version: 1.3.2
+ * Description: CFDB7送信データの自動削除を設定し、バックアップと復元を行います。
+ * Version: 1.4.0
  * License: GPL-2.0-or-later
  * Requires PHP: 7.2
  * Requires at least: 5.3
@@ -13,13 +13,17 @@ final class CFDB7_Retention {
     const OPTION = 'cfdb7_retention_days';
     const FORM_OPTION = 'cfdb7_retention_form_ids';
     const HOOK = 'cfdb7_retention_cleanup';
+    const DAY_SECONDS = 86400;
+    const MAX_DAYS = 36500;
 
     public static function init() {
         add_action('admin_menu', function () {
-            add_options_page('CFDB7 データ保持', 'CFDB7 データ保持', 'manage_options', 'cfdb7-retention', array(__CLASS__, 'page'));
+            add_options_page('CFDB7 自動削除', 'CFDB7 自動削除', 'manage_options', 'cfdb7-retention', array(__CLASS__, 'page'));
         });
-        add_action('admin_init', function () {
-            register_setting('cfdb7_retention', self::OPTION, array('sanitize_callback' => array(__CLASS__, 'sanitize'), 'default' => 0));
+        add_action('admin_enqueue_scripts', function ($screen) {
+            if ($screen !== 'settings_page_cfdb7-retention') { return; }
+            wp_enqueue_style('cfdb7-retention-admin', plugins_url('assets/admin.css', __FILE__), array(), '1.4.0');
+            wp_enqueue_script('cfdb7-retention-admin', plugins_url('assets/admin.js', __FILE__), array(), '1.4.0', true);
         });
         add_action('admin_post_cfdb7_retention_forms', array(__CLASS__, 'save_forms'));
         add_action('init', function () {
@@ -33,12 +37,23 @@ final class CFDB7_Retention {
         }
     }
 
-    public static function sanitize($value) {
-        if (!in_array($value, array(0, 3, '0', '3'), true)) {
-            add_settings_error(self::OPTION, 'invalid', '保持期間は0または3を指定してください。');
-            return (string) get_option(self::OPTION, 0) === '3' ? 3 : 0;
+    private static function parse_days($value) {
+        if ((!is_int($value) && !is_string($value)) || !preg_match('/\A(?:0|[1-9][0-9]{0,4})\z/', (string) $value)) {
+            return null;
         }
-        return (int) $value;
+        $days = (int) $value;
+        return $days <= min(self::MAX_DAYS, intdiv(PHP_INT_MAX, self::DAY_SECONDS)) ? $days : null;
+    }
+
+    public static function retention_days() {
+        return self::parse_days(get_option(self::OPTION, 0)) ?? 0;
+    }
+
+    public static function cutoff_epoch($now, $days) {
+        if (!is_int($days) || $days !== self::parse_days($days) || $days === 0) {
+            throw new RuntimeException('RETENTION_DISABLED');
+        }
+        return $now - $days * self::DAY_SECONDS;
     }
 
     public static function policy() {
@@ -107,8 +122,11 @@ final class CFDB7_Retention {
         }
         $catalog = self::catalog();
         $forms = self::normalize_forms($_POST['form_ids'] ?? array(), $catalog);
-        if (!$catalog || $forms === null) {
-            wp_die('対象フォームの設定が無効です。設定は変更されていません。', '', array('response' => 400));
+        $mode = $_POST['cleanup_mode'] ?? '';
+        $days = $mode === 'stop' ? 0 : ($mode === 'elapsed' ? self::parse_days($_POST['retention_days'] ?? null) : null);
+        if ($mode === 'elapsed' && $days === 0) { $days = null; }
+        if ($days === null || $forms === null || (!$catalog && $days > 0)) {
+            wp_die('保持日数または対象フォームが無効です。設定は変更されていません。', '', array('response' => 400));
         }
         $supported = self::supported_forms();
         $approved = array_values(array_intersect($forms, $supported));
@@ -123,15 +141,35 @@ final class CFDB7_Retention {
         }
         try {
             self::clear_option_cache();
-            update_option(self::FORM_OPTION, $scope, false);
-            self::clear_option_cache();
-            $saved = get_option(self::FORM_OPTION, null) === $scope;
+            $previous_days = self::retention_days();
+            $old_scope = get_option(self::FORM_OPTION, array());
+            if (($days !== $previous_days || $scope !== $old_scope) && $days > 0 && $approved
+                && ($_POST['confirm_cleanup'] ?? '') !== '1') {
+                wp_die('自動削除の条件を確認してから保存してください。', '', array('response' => 400));
+            }
+            $saved = true;
+            if ($days !== $previous_days || $scope !== $old_scope) {
+                // Fail closed: a partial save can pause cleanup, but cannot activate a mismatched scope.
+                $saved = self::save_days(0);
+                if ($saved && $scope !== $old_scope) {
+                    update_option(self::FORM_OPTION, $scope, false);
+                    self::clear_option_cache();
+                    $saved = get_option(self::FORM_OPTION, null) === $scope;
+                }
+                if ($saved && $days > 0) { $saved = self::save_days($days); }
+            }
         } finally {
             $db->get_var($db->prepare('SELECT RELEASE_LOCK(%s)', $lock));
         }
         if (!$saved) { wp_die('対象フォームを保存できませんでした。', '', array('response' => 500)); }
         wp_safe_redirect(add_query_arg('cfdb7_forms_saved', '1', admin_url('options-general.php?page=cfdb7-retention')));
         exit;
+    }
+
+    private static function save_days($days) {
+        update_option(self::OPTION, $days, false);
+        self::clear_option_cache();
+        return self::parse_days(get_option(self::OPTION, 0)) === $days;
     }
 
     public static function clear_option_cache() {
@@ -143,73 +181,92 @@ final class CFDB7_Retention {
     private static function form_settings() {
         $catalog = self::catalog();
         $supported = self::supported_forms();
-        echo '<h2>自動削除の対象フォーム</h2>';
-        echo '<p>対象フォームと保持期間（3日）の両方を保存するまでは自動削除しません。全てのチェックを外して保存すると削除対象はなくなります。バックアップはこの設定に関係なく全フォームが対象です。</p>';
-        if (isset($_GET['cfdb7_forms_saved']) && $_GET['cfdb7_forms_saved'] === '1') {
-            echo '<div class="notice notice-success"><p>対象フォームを保存しました。</p></div>';
-        }
-        if (!$catalog) {
-            echo '<p>公開済みの Contact Form 7 フォームが見つかりません。ここでは設定を変更できません。</p>';
-            return;
-        }
+        $approved_count = count(array_intersect($catalog, $supported));
+        $days = self::retention_days();
         list($approved, $held) = self::saved_scope();
-        $selected = array_merge($approved, $held);
-        $eligible = self::selected_forms();
+        $selected = array_map('strval', array_filter(array_merge($approved, $held), function ($id) {
+            return is_int($id) || is_string($id);
+        }));
+        $policy = self::policy();
         $hold_reason = apply_filters('cfdb7_retention_held_reason', 'このサイトの自動削除条件を満たしていません。');
-        echo '<p>'.esc_html(sprintf('登録フォーム %d件／自動削除の候補 %d件', count($catalog), count(array_intersect($catalog, $supported)))).'</p>';
-        if (array_diff($catalog, $supported) || array_diff($held, $eligible)) {
-            echo '<p><strong>保留：</strong>チェックして保存できますが、保留中の送信データは自動削除しません。理由が解消された後、対象フォームを確認して保存し直してください。</p>';
+        if (isset($_GET['cfdb7_forms_saved']) && $_GET['cfdb7_forms_saved'] === '1') {
+            echo '<div class="notice notice-success inline"><p>自動削除の設定を保存しました。</p></div>';
         }
-        echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
+        echo '<form class="cfdb7-editor" method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
         wp_nonce_field('cfdb7_retention_forms');
         echo '<input type="hidden" name="action" value="cfdb7_retention_forms">';
-        echo '<input type="hidden" name="forms_present" value="1"><fieldset><legend class="screen-reader-text">対象フォーム</legend>';
+        echo '<input type="hidden" name="forms_present" value="1">';
+        echo '<fieldset class="cfdb7-period"><legend><strong>自動削除の設定</strong></legend>';
+        echo '<label class="cfdb7-mode"><input type="radio" name="cleanup_mode" value="stop"'.checked($days === 0, true, false).' required> 削除しない（停止）</label>';
+        echo '<label class="cfdb7-mode"><input type="radio" name="cleanup_mode" value="elapsed"'.checked($days > 0, true, false).'> 指定日数後に削除</label>';
+        echo '<span class="cfdb7-days"><label for="retention-days">削除までの日数</label> ';
+        echo '<input id="retention-days" type="number" inputmode="numeric" min="1" max="'.esc_attr(self::MAX_DAYS).'" step="1" name="retention_days" value="'.esc_attr($days > 0 ? $days : '').'" aria-describedby="cfdb7-days-help"> 日</span>';
+        echo '<p id="cfdb7-days-help">'.esc_html($policy::description()).'</p></fieldset>';
+        echo '<div class="cfdb7-list-title"><h2>対象フォーム</h2><span>登録 '.esc_html(count($catalog)).'件</span></div>';
+        echo '<div class="cfdb7-tools" hidden><div class="cfdb7-filters" role="group" aria-label="対象フォームを絞り込む">';
+        foreach (array('all'=>'すべて '.count($catalog), 'candidate'=>'削除候補 '.$approved_count, 'held'=>'保留 '.(count($catalog)-$approved_count)) as $key=>$label) {
+            echo '<button class="button" type="button" data-cfdb7-filter="'.esc_attr($key).'" aria-pressed="'.($key==='all'?'true':'false').'">'.esc_html($label).'</button>';
+        }
+        echo '</div><label for="cfdb7-search" class="screen-reader-text">フォーム名・IDで検索</label><input id="cfdb7-search" type="search" placeholder="フォーム名・IDで検索"></div>';
+        echo '<p class="description">保留でも選択を保存できますが、送信データは削除しません。</p>';
+        echo '<div class="cfdb7-table-scroll" tabindex="0" role="region" aria-label="フォーム一覧"><table class="widefat cfdb7-table"><thead><tr><th scope="col"><span class="screen-reader-text">選択</span></th><th scope="col">フォーム名</th><th scope="col">ID</th><th scope="col">状態</th></tr></thead><tbody>';
         foreach ($catalog as $id) {
             $post = get_post($id);
-            $title = $post && $post->post_type === 'wpcf7_contact_form' ? $post->post_title : '';
+            $title = $post && $post->post_type === 'wpcf7_contact_form' && $post->post_title !== '' ? $post->post_title : 'フォーム名未確認';
             $supported_here = in_array($id, $supported, true);
-            $notice = !$supported_here ? $hold_reason
-                : (in_array($id, $held, true) ? '条件を満たしました。自動削除の候補にするには再保存が必要です。' : '');
-            $notice_id = 'cfdb7-form-note-'.$id;
-            echo '<p><label><input type="checkbox" name="form_ids[]" value="'.esc_attr($id).'"'
-                .checked(in_array($id, $selected, true) || in_array((string) $id, $selected, true), true, false)
-                .($notice !== '' ? ' aria-describedby="'.esc_attr($notice_id).'"' : '').'> '
-                .esc_html(($title !== '' ? $title : 'フォーム名未確認').'（ID: '.$id.'）').'</label>';
+            // Reapproved forms are rendered as held until the administrator resaves.
+            $was_held = in_array($id, $held, true);
+            $status = $supported_here && !$was_held ? 'candidate' : 'held';
+            $label = $status === 'candidate' ? '削除候補' : '保留';
+            $notice = !$supported_here ? $hold_reason : ($was_held ? '条件を満たしました。対象にするには保存し直してください。' : '');
+            $name = 'cfdb7-form-'.$id;
+            echo '<tr data-cfdb7-state="'.esc_attr($status).'" data-cfdb7-approved="'.($supported_here?'1':'0').'"><td>';
+            echo '<input id="'.esc_attr($name).'" type="checkbox" name="form_ids[]" value="'.esc_attr($id).'"'.checked(in_array((string)$id, $selected, true), true, false).'></td>';
+            echo '<th scope="row"><label for="'.esc_attr($name).'">'.esc_html($title).'</label></th>';
+            echo '<td>'.esc_html($id).'</td><td>';
             if ($notice !== '') {
-                echo '<br><span class="description" id="'.esc_attr($notice_id).'"><strong>保留：</strong> '.esc_html($notice).'</span>';
+                echo '<details class="cfdb7-held"><summary>'.esc_html($label).' <span class="screen-reader-text">の理由</span></summary><p>'.esc_html($notice).'</p></details>';
+            } else {
+                echo '<span class="cfdb7-badge">'.esc_html($label).'</span>';
             }
-            echo '</p>';
+            echo '</td></tr>';
         }
-        echo '</fieldset>';
-        submit_button('対象フォームを保存', 'secondary');
-        echo '</form>';
+        echo '<tr id="cfdb7-empty"'.($catalog?' hidden':'').'><td colspan="4">該当するフォームはありません。</td></tr></tbody></table></div>';
+        echo '<details class="cfdb7-confirm" open><summary>変更内容を確認</summary><p id="cfdb7-review-summary" aria-live="polite">削除までの日数と選択対象を確認してください。</p>';
+        echo '<label><input type="checkbox" name="confirm_cleanup" value="1"> 選択した削除候補の送信データが、指定した日数を過ぎると削除されることを確認しました。</label>';
+        echo '<div class="cfdb7-save">';
+        submit_button('設定を保存', 'primary', 'submit', false);
+        echo '</div></details></form>';
     }
 
     public static function enabled() {
         $policy = self::policy();
-        return $policy::enabled() && in_array(get_option(self::OPTION, 0), array(3, '3'), true)
-            && self::selected_forms() !== array();
+        return $policy::enabled() && self::retention_days() > 0 && self::selected_forms() !== array();
     }
 
     public static function page() {
         if (!current_user_can('manage_options')) { return; }
-        echo '<div class="wrap"><h1>CFDB7 データ保持</h1>';
-        settings_errors();
-        echo '<form method="post" action="options.php">';
-        settings_fields('cfdb7_retention');
-        echo '<p><label for="retention-days">保持期間（日）</label> <input id="retention-days" type="number" min="0" max="3" step="3" name="'.esc_attr(self::OPTION).'" value="'.esc_attr((string) get_option(self::OPTION, 0) === '3' ? 3 : 0).'"></p>';
-        $policy = self::policy();
-        echo '<p>'.esc_html($policy::description()).'</p>';
-        submit_button();
-        echo '</form><p>最終結果: '.esc_html(get_option('cfdb7_retention_result', '未実行')).'</p>';
-        self::form_settings();
-        if (current_user_can('cfdb7_access')) {
+        $backup_allowed = current_user_can('cfdb7_access');
+        $is_backup = $backup_allowed && ($_GET['view'] ?? '') === 'backup';
+        $url = admin_url('options-general.php?page=cfdb7-retention');
+        echo '<div class="wrap cfdb7-admin"><div class="cfdb7-title"><h1>CFDB7 自動削除</h1><span class="cfdb7-badge">'.(self::enabled()?'自動削除は有効':'自動削除は停止中').'</span></div>';
+        if ($backup_allowed) {
+            echo '<nav class="cfdb7-nav" aria-label="CFDB7設定">';
+            echo '<a href="'.esc_url($url).'"'.(!$is_backup?' aria-current="page"':'').'>削除設定</a>';
+            echo '<a href="'.esc_url(add_query_arg('view', 'backup', $url)).'"'.($is_backup?' aria-current="page"':'').'>バックアップ / 復元</a></nav>';
+        }
+        if (!$is_backup) {
+            self::form_settings();
+            echo '<p class="description">最終結果: '.esc_html(get_option('cfdb7_retention_result', '未実行')).'</p></div>';
+            return;
+        }
+        if ($backup_allowed) {
             echo '<h2>バックアップ</h2><p>送信データ全件を復元用ファイルとして保存します。CFDB7標準CSVとは異なります。添付ファイル本体は含みません。サイトの認証キーを変更した後は、このファイルを取り込めません。ファイルには個人情報が含まれるため大切に保管してください。ディレクトリ設定は不要です。</p>';
             echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
             wp_nonce_field('cfdb7_backup_export');
             echo '<input type="hidden" name="action" value="cfdb7_backup_export">';
             submit_button('バックアップをエクスポート', 'secondary');
-            echo '</form><h2>バックアップから復元</h2><p>この画面で保存した同じサイトのファイルを選択してください。既存データは上書きしません。同じIDで内容が異なる場合は取込全体を中止します。復元後は自動削除を停止するため保持期間を0に戻します。取込中は新しい送信の保存が待たされる場合があるため、アクセスの少ない時間に操作してください。上限64MiB（サーバーのアップロード上限 '.esc_html(size_format(wp_max_upload_size())).'）。</p>';
+            echo '</form><h2>バックアップから復元</h2><p>この画面で保存した同じサイトのファイルを選択してください。既存データは上書きしません。同じIDで内容が異なる場合は取込全体を中止します。復元後は「削除しない（停止）」に切り替わります。取込中は新しい送信の保存が待たされる場合があるため、アクセスの少ない時間に操作してください。上限64MiB（サーバーのアップロード上限 '.esc_html(size_format(wp_max_upload_size())).'）。</p>';
             echo '<form method="post" enctype="multipart/form-data" action="'.esc_url(admin_url('admin-post.php')).'">';
             wp_nonce_field('cfdb7_backup_import');
             echo '<input type="hidden" name="action" value="cfdb7_backup_import"><p><label for="cfdb7-backup">復元用ファイル</label> <input type="file" id="cfdb7-backup" name="backup" accept=".ndjson" required></p><p><label><input type="checkbox" name="confirm_restore" value="1" required>不足している送信データを復元し、保持期間を無期限に戻します。</label></p>';
@@ -221,11 +278,16 @@ final class CFDB7_Retention {
 
     public static function preview() {
         try {
+            $days = self::retention_days();
+            if ($days === 0) {
+                WP_CLI::line(wp_json_encode(array('retentionDays'=>0, 'eligible'=>0, 'state'=>'disabled')));
+                return;
+            }
             $policy = self::policy();
             $db = $policy::database();
             $previous = $db->suppress_errors(true);
             try {
-                $report = $policy::preview($db, $policy::cutoff(time()));
+                $report = $policy::preview($db, $policy::cutoff(time(), $days));
             } finally {
                 $db->suppress_errors($previous);
             }
@@ -237,12 +299,13 @@ final class CFDB7_Retention {
 
     public static function run() {
         if (!self::enabled()) { return; }
+        $days = self::retention_days();
         try {
             $policy = self::policy();
             $db = $policy::database();
             $previous = $db->suppress_errors(true);
             try {
-                $count = $policy::delete_batch($db, $policy::cutoff(time()));
+                $count = $policy::delete_batch($db, $policy::cutoff(time(), $days), $days);
             } finally {
                 $db->suppress_errors($previous);
             }

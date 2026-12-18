@@ -18,7 +18,7 @@ final class CFDB7_Cleanup {
     }
 
     public static function description() {
-        return '0は自動削除停止、3は72時間を超えた選択フォームの送信が対象です。添付の参照を検出した送信は残します。削除はサーバー側で明示的に有効にした場合のみ、毎時最大100件です。';
+        return '「削除しない（停止）」では自動削除しません。削除を選んだ場合、設定日数×24時間を超えた選択フォームの送信データが対象です。添付の参照を検出した送信は残します。削除はサーバー側で明示的に有効にした場合のみ、毎時最大100件です。';
     }
 
     public static function database() {
@@ -34,11 +34,11 @@ final class CFDB7_Cleanup {
         return $table;
     }
 
-    public static function cutoff($now) {
-        $cutoff = $now - 72 * HOUR_IN_SECONDS;
+    public static function cutoff($now, $days) {
+        $cutoff = CFDB7_Retention::cutoff_epoch($now, $days);
         $zone = wp_timezone();
         // Local DATETIME is ambiguous near clock changes; hold rather than delete early.
-        $transitions = $zone->getTransitions($cutoff - 24 * HOUR_IN_SECONDS, $now + 24 * HOUR_IN_SECONDS);
+        $transitions = $zone->getTransitions($cutoff - 24 * HOUR_IN_SECONDS, $cutoff + 24 * HOUR_IN_SECONDS);
         if (is_array($transitions) && count($transitions) > 1) {
             throw new RuntimeException('CLOCK_TRANSITION');
         }
@@ -61,12 +61,12 @@ final class CFDB7_Cleanup {
         return array('cutoffExclusive' => $cutoff, 'selectedFormIds' => $forms, 'maximumPerRun' => self::LIMIT, 'forms' => $rows);
     }
 
-    public static function delete_batch($db, $cutoff) {
+    public static function delete_batch($db, $cutoff, $expected_days) {
         $table = self::table($db);
         $lock = CFDB7_Backup::lock($db, $table);
         try {
             CFDB7_Retention::clear_option_cache();
-            if (!CFDB7_Retention::enabled()) { return 0; }
+            if (!CFDB7_Retention::enabled() || CFDB7_Retention::retention_days() !== $expected_days) { return 0; }
             $engine = $db->get_var($db->prepare('SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', $table));
             if ($engine !== 'InnoDB' || $db->query('START TRANSACTION') === false) {
                 throw new RuntimeException('TRANSACTION_UNAVAILABLE');

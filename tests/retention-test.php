@@ -12,7 +12,7 @@ function esc_attr($text) { return esc_html($text); }
 function esc_url($text) { return esc_html($text); }
 function settings_errors() {}
 function settings_fields($group) {}
-function submit_button($title = '', $mode = '') {}
+function submit_button(...$args) {}
 function admin_url($path) { return 'https://test.invalid/wp-admin/'.$path; }
 function wp_nonce_field($action) { echo '<input name="_wpnonce" value="fixture">'; }
 function checked($actual, $expected, $echo) { return $actual === $expected ? ' checked="checked"' : ''; }
@@ -45,7 +45,7 @@ foreach (array(0, '', -1, '1.5', 'abc', array(1), 36501) as $days) {
 check($wpdb->deletes === 0, 'disabled and invalid retention never delete');
 $options[CFDB7_Retention::OPTION] = 3; CFDB7_Retention::run();
 check($wpdb->deletes === 0, 'three days alone never enables retention');
-check(CFDB7_Retention::sanitize('bad') === 3 && CFDB7_Retention::sanitize('30') === 3, 'invalid value retains supported setting');
+check(CFDB7_Retention::retention_days() === 3, 'existing setting 3 stays valid');
 $row = array('form_id'=>'1','form_post_id'=>'2','form_value'=>base64_encode(serialize(array('test'=>array("日本語", "a\0b")))),'form_date'=>'2025-01-01 00:00:00');
 function stream_for($row, $footer = true, $site = 'https://test.invalid') {
     $f = tmpfile();
@@ -94,7 +94,7 @@ check(CFDB7_Retention::enabled() && CFDB7_Retention::selected_forms() === array(
 unset($fixture_policy, $options[CFDB7_Retention::FORM_OPTION], $options[CFDB7_Retention::OPTION]);
 $_SERVER['REQUEST_METHOD'] = 'POST';
 function save_forms_fixture($post, $code) {
-    $_POST = $post;
+    $_POST = $post + array('cleanup_mode'=>array_key_exists('retention_days', $post) && $post['retention_days'] !== '0' ? 'elapsed' : 'stop');
     try { CFDB7_Retention::save_forms(); }
     catch (RuntimeException $error) { return $error->getCode() === $code; }
     return false;
@@ -138,7 +138,7 @@ $options[CFDB7_Retention::OPTION] = 3;
 check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('22')),302), 'unsupported existing form can be explicitly saved');
 check(!CFDB7_Retention::enabled() && CFDB7_Retention::selected_forms() === array(), 'held-only selection cannot activate cleanup');
 ob_start(); CFDB7_Retention::page(); $html=ob_get_clean();
-check(strpos($html,'value="22" checked="checked" aria-describedby="cfdb7-form-note-22"') !== false
+check(strpos($html,'value="22" checked="checked"') !== false
     && strpos($html,'保留') !== false && strpos($html,'disabled') === false, 'held form is checked, editable and visibly explained');
 check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11','22')),302)
     && CFDB7_Retention::selected_forms() === array(11), 'mixed selection does not expand the deletion scope');
@@ -148,3 +148,23 @@ check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11','22')
     && CFDB7_Retention::selected_forms() === array(11,22), 'administrator can explicitly resave after approval');
 check(save_forms_fixture(array('forms_present'=>'1'),302)
     && !CFDB7_Retention::enabled(), 'clear-all disables cleanup after mixed selections');
+
+$fixture_policy = FixtureLimitedPolicy::class;
+FixtureLimitedPolicy::$ids = array(11);
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11'),'retention_days'=>'14'),400)
+    && CFDB7_Retention::retention_days() === 0, 'positive retention for eligible forms requires confirmation');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11','22'),'retention_days'=>'14','confirm_cleanup'=>'1'),302)
+    && CFDB7_Retention::retention_days() === 14
+    && CFDB7_Retention::selected_forms() === array(11), 'confirmed 14 days saves without allowing held rows');
+foreach (array('', '-1', '1.5', '1e3', '36501', true, array('14')) as $bad_days) {
+    check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11'),'retention_days'=>$bad_days,'confirm_cleanup'=>'1'),400)
+        && CFDB7_Retention::retention_days() === 14, 'invalid input leaves saved period and scope unchanged');
+}
+check(CFDB7_Retention::cutoff_epoch(2000000000, 14) === 1998790400, 'custom cutoff uses exact elapsed days');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11'),'retention_days'=>'0'),302)
+    && !CFDB7_Retention::enabled(), 'explicit zero disables without requiring confirmation');
+
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11'),'cleanup_mode'=>'elapsed','retention_days'=>'0','confirm_cleanup'=>'1'),400)
+    && CFDB7_Retention::retention_days() === 0, 'zero cannot be used to opt in to cleanup');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11'),'cleanup_mode'=>'stop','retention_days'=>'14'),302)
+    && !CFDB7_Retention::enabled(), 'explicit stop overrides a stale days field');

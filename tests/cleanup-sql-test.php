@@ -45,12 +45,13 @@ function check($condition, $label) {
 $wpdb = new FixtureDB($conn);
 $tz = 'Asia/Tokyo';
 $now = strtotime('2026-05-16T03:00:00Z');
-$cutoff = CFDB7_Cleanup::cutoff($now);
+$cutoff = CFDB7_Cleanup::cutoff($now, 3);
 check($cutoff === '2026-05-13 12:00:00', 'local cutoff is exclusive');
 $tz = 'America/New_York';
-try { CFDB7_Cleanup::cutoff(strtotime('2026-11-02T12:00:00Z')); $held = false; }
+try { CFDB7_Cleanup::cutoff(strtotime('2026-11-04T06:30:00Z'), 3); $held = false; }
 catch (RuntimeException $e) { $held = $e->getMessage() === 'CLOCK_TRANSITION'; }
 check($held, 'clock transition holds rows instead of choosing an ambiguous time');
+check(CFDB7_Cleanup::cutoff(strtotime('2026-12-10T12:00:00Z'), 30) === '2026-11-10 07:00:00', 'long periods work when cutoff is unambiguous');
 $tz = 'Asia/Tokyo';
 $conn->exec('CREATE TABLE fixture_db7_forms (form_id BIGINT PRIMARY KEY, form_post_id BIGINT, form_date DATETIME, form_value LONGTEXT) ENGINE=InnoDB');
 $insert = $conn->prepare('INSERT INTO fixture_db7_forms VALUES (?,?,?,?)');
@@ -59,14 +60,16 @@ $insert->execute(array(103,22,'2026-05-13 11:59:59','fixture'));
 $insert->execute(array(104,11,'2026-05-13 11:59:59','imagecfdb7_file'));
 $insert->execute(array(105,11,$cutoff,'fixture'));
 $options = array(CFDB7_Retention::OPTION=>0, CFDB7_Retention::FORM_OPTION=>array(11));
-check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff) === 0, 'server opt-in alone does not delete');
+check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff, 3) === 0, 'server opt-in alone does not delete');
+$options[CFDB7_Retention::OPTION] = 14;
+check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff, 3) === 0, 'stale cutoff cannot delete after retention changes');
 $options[CFDB7_Retention::OPTION] = 3;
 $report = CFDB7_Cleanup::preview($wpdb, $cutoff);
 check($report['selectedFormIds'] === array(11) && (int) $report['forms'][0]['eligible'] === 102, 'read-only preview counts only selected eligible rows');
-check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff) === 100, 'enforces the per-run batch limit');
+check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff, 3) === 100, 'enforces the per-run batch limit');
 $options[CFDB7_Retention::FORM_OPTION] = array();
-check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff) === 0, 'empty selection pauses cleanup');
+check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff, 3) === 0, 'empty selection pauses cleanup');
 $options[CFDB7_Retention::FORM_OPTION] = array(11);
-check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff) === 2
+check(CFDB7_Cleanup::delete_batch($wpdb, $cutoff, 3) === 2
     && array_map('intval', $conn->query('SELECT form_id FROM fixture_db7_forms ORDER BY form_id')->fetchAll(PDO::FETCH_COLUMN)) === array(103,104,105),
     'other form, attachment and exact cutoff remain untouched');
