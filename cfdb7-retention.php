@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CFDB7 Retention
  * Description: CFDB7の保存期間と復元用データのエクスポート・インポートを管理します。
- * Version: 1.3.0
+ * Version: 1.3.1
  * License: GPL-2.0-or-later
  * Requires PHP: 7.2
  * Requires at least: 5.3
@@ -75,13 +75,7 @@ final class CFDB7_Retention {
 
     public static function selected_forms() {
         $supported = self::supported_forms();
-        // Distinguish an unset scope from the administrator explicitly selecting no forms.
-        $legacy = new stdClass();
-        $value = get_option(self::FORM_OPTION, $legacy);
-        if ($value === $legacy) {
-            $policy = self::policy();
-            $value = $policy::default_forms($supported);
-        }
+        $value = get_option(self::FORM_OPTION, array());
         return self::normalize_forms($value, $supported) ?? array();
     }
 
@@ -124,7 +118,7 @@ final class CFDB7_Retention {
     private static function form_settings() {
         $supported = self::supported_forms();
         echo '<h2>自動削除の対象フォーム</h2>';
-        echo '<p>選択したフォームのみ、上記の保存期間と削除条件を適用します。全てのチェックを外して保存すると削除対象はなくなります。バックアップはこの設定に関係なく全フォームが対象です。</p>';
+        echo '<p>対象フォームと保持期間（3日）の両方を保存するまでは自動削除しません。全てのチェックを外して保存すると削除対象はなくなります。バックアップはこの設定に関係なく全フォームが対象です。</p>';
         if (isset($_GET['cfdb7_forms_saved']) && $_GET['cfdb7_forms_saved'] === '1') {
             echo '<div class="notice notice-success"><p>対象フォームを保存しました。</p></div>';
         }
@@ -151,7 +145,7 @@ final class CFDB7_Retention {
 
     public static function enabled() {
         $policy = self::policy();
-        return $policy::enabled() && (string) get_option(self::OPTION, 0) === '3'
+        return $policy::enabled() && in_array(get_option(self::OPTION, 0), array(3, '3'), true)
             && self::selected_forms() !== array();
     }
 

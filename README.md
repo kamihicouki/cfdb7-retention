@@ -8,7 +8,7 @@ Place the directory in `wp-content/plugins/cfdb7-retention/`, activate **CFDB7 R
 
 ## Choose forms and review cleanup
 
-1. Select only the forms you intend to clean up under **自動削除の対象フォーム** and save. No forms are selected by default. An empty selection stops cleanup.
+1. Select only the forms you intend to clean up under **自動削除の対象フォーム** and save. An installation deletes nothing until an administrator saves both a supported retention period and at least one eligible form, and the server-level opt-in is enabled. An unset or empty selection stops cleanup, even if a site policy supplies legacy defaults.
 2. Back up the data, then run `wp cfdb7-retention preview` to review counts without deletion. Confirm results on a disposable copy first. This policy assumes CFDB7 used the same WordPress site timezone when saving the rows. If the site timezone has changed, leave cleanup disabled until you have validated the timestamps.
 3. To enable automatic cleanup, set the retention period to **3** and deliberately set `define('CFDB7_RETENTION_ENABLE_CLEANUP', true);` in `wp-config.php`. Either switch alone is insufficient. Only selected rows **older than 72 hours** are eligible, up to 100 per hourly execution. Cleanup skips detected CFDB7 attachment references and never edits attachments. Scheduled execution depends on WP-Cron.
 4. To stop, set the retention period to **0**, unselect all forms, or remove the server opt-in. Deletions cannot be undone without a suitable backup.
@@ -21,7 +21,7 @@ Export covers all CFDB7 submission rows, not just selected forms. The integrity-
 
 ## Site policy extension
 
-A site's private plugin can hook `cfdb7_retention_policy` and supply a class implementing the static methods of `CFDB7_Cleanup`: `supported_forms`, `default_forms`, `enabled`, `description`, `database`, `cutoff`, `preview`, `delete_batch`. Call `CFDB7_Retention::selected_forms()` in the concrete preview/delete path and use the same `CFDB7_Backup::lock` scope as the settings form and restore. The built-in policy does not enable cleanup automatically.
+A site's private plugin can hook `cfdb7_retention_policy` and supply a class implementing the static methods of `CFDB7_Cleanup`: `supported_forms`, `enabled`, `description`, `database`, `cutoff`, `preview`, `delete_batch`. Call `CFDB7_Retention::selected_forms()` in the concrete preview/delete path and use the same `CFDB7_Backup::lock` scope as the settings form and restore. The built-in policy does not enable cleanup automatically.
 
 ## Tests
 

@@ -13,8 +13,6 @@ final class CFDB7_Cleanup {
         ));
     }
 
-    public static function default_forms($supported) { return array(); }
-
     public static function enabled() {
         return defined('CFDB7_RETENTION_ENABLE_CLEANUP') && CFDB7_RETENTION_ENABLE_CLEANUP === true;
     }
