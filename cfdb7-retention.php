@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CFDB7 Retention
  * Description: CFDB7の保存期間と復元用データのエクスポート・インポートを管理します。
- * Version: 1.3.1
+ * Version: 1.3.2
  * License: GPL-2.0-or-later
  * Requires PHP: 7.2
  * Requires at least: 5.3
@@ -73,10 +73,30 @@ final class CFDB7_Retention {
         return array_values(array_intersect($supported, $ids));
     }
 
+    private static function catalog() {
+        if (!post_type_exists('wpcf7_contact_form')) { return array(); }
+        $ids = get_posts(array(
+            'post_type' => 'wpcf7_contact_form', 'post_status' => 'publish', 'numberposts' => -1,
+            'orderby' => 'ID', 'order' => 'ASC', 'fields' => 'ids', 'suppress_filters' => true,
+        ));
+        return array_values(array_unique(array_filter(array_map('intval', $ids))));
+    }
+
+    private static function saved_scope() {
+        $value = get_option(self::FORM_OPTION, array());
+        if (!is_array($value)) { return array(array(), array()); }
+        if (array_key_exists('approved', $value) || array_key_exists('held', $value)) {
+            return count($value) === 2 && isset($value['approved'], $value['held'])
+                && is_array($value['approved']) && is_array($value['held'])
+                ? array($value['approved'], $value['held']) : array(array(), array());
+        }
+        return array($value, array()); // Existing installs store a flat array.
+    }
+
     public static function selected_forms() {
         $supported = self::supported_forms();
-        $value = get_option(self::FORM_OPTION, array());
-        return self::normalize_forms($value, $supported) ?? array();
+        list($approved) = self::saved_scope();
+        return self::normalize_forms($approved, $supported) ?? array();
     }
 
     public static function save_forms() {
@@ -85,11 +105,16 @@ final class CFDB7_Retention {
         if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || ($_POST['forms_present'] ?? '') !== '1') {
             wp_die('対象フォームを保存できません。', '', array('response' => 400));
         }
-        $supported = self::supported_forms();
-        $forms = self::normalize_forms($_POST['form_ids'] ?? array(), $supported);
-        if (!$supported || $forms === null) {
+        $catalog = self::catalog();
+        $forms = self::normalize_forms($_POST['form_ids'] ?? array(), $catalog);
+        if (!$catalog || $forms === null) {
             wp_die('対象フォームの設定が無効です。設定は変更されていません。', '', array('response' => 400));
         }
+        $supported = self::supported_forms();
+        $approved = array_values(array_intersect($forms, $supported));
+        $held = array_values(array_diff($forms, $supported));
+        // A form held at save time is never promoted by a policy change alone.
+        $scope = $held ? array('approved' => $approved, 'held' => $held) : $approved;
         try {
             list($db, $table) = CFDB7_Backup::connection();
             $lock = CFDB7_Backup::lock($db, $table);
@@ -98,9 +123,9 @@ final class CFDB7_Retention {
         }
         try {
             self::clear_option_cache();
-            update_option(self::FORM_OPTION, $forms, false);
+            update_option(self::FORM_OPTION, $scope, false);
             self::clear_option_cache();
-            $saved = get_option(self::FORM_OPTION, null) === $forms;
+            $saved = get_option(self::FORM_OPTION, null) === $scope;
         } finally {
             $db->get_var($db->prepare('SELECT RELEASE_LOCK(%s)', $lock));
         }
@@ -116,27 +141,44 @@ final class CFDB7_Retention {
     }
 
     private static function form_settings() {
+        $catalog = self::catalog();
         $supported = self::supported_forms();
         echo '<h2>自動削除の対象フォーム</h2>';
         echo '<p>対象フォームと保持期間（3日）の両方を保存するまでは自動削除しません。全てのチェックを外して保存すると削除対象はなくなります。バックアップはこの設定に関係なく全フォームが対象です。</p>';
         if (isset($_GET['cfdb7_forms_saved']) && $_GET['cfdb7_forms_saved'] === '1') {
             echo '<div class="notice notice-success"><p>対象フォームを保存しました。</p></div>';
         }
-        if (!$supported) {
-            echo '<p>フォーム一覧を確認できません。自動削除は停止し、ここでは設定を変更できません。</p>';
+        if (!$catalog) {
+            echo '<p>公開済みの Contact Form 7 フォームが見つかりません。ここでは設定を変更できません。</p>';
             return;
         }
-        $selected = self::selected_forms();
+        list($approved, $held) = self::saved_scope();
+        $selected = array_merge($approved, $held);
+        $eligible = self::selected_forms();
+        $hold_reason = apply_filters('cfdb7_retention_held_reason', 'このサイトの自動削除条件を満たしていません。');
+        echo '<p>'.esc_html(sprintf('登録フォーム %d件／自動削除の候補 %d件', count($catalog), count(array_intersect($catalog, $supported)))).'</p>';
+        if (array_diff($catalog, $supported) || array_diff($held, $eligible)) {
+            echo '<p><strong>保留：</strong>チェックして保存できますが、保留中の送信データは自動削除しません。理由が解消された後、対象フォームを確認して保存し直してください。</p>';
+        }
         echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
         wp_nonce_field('cfdb7_retention_forms');
         echo '<input type="hidden" name="action" value="cfdb7_retention_forms">';
         echo '<input type="hidden" name="forms_present" value="1"><fieldset><legend class="screen-reader-text">対象フォーム</legend>';
-        foreach ($supported as $id) {
+        foreach ($catalog as $id) {
             $post = get_post($id);
             $title = $post && $post->post_type === 'wpcf7_contact_form' ? $post->post_title : '';
+            $supported_here = in_array($id, $supported, true);
+            $notice = !$supported_here ? $hold_reason
+                : (in_array($id, $held, true) ? '条件を満たしました。自動削除の候補にするには再保存が必要です。' : '');
+            $notice_id = 'cfdb7-form-note-'.$id;
             echo '<p><label><input type="checkbox" name="form_ids[]" value="'.esc_attr($id).'"'
-                .checked(in_array($id, $selected, true), true, false).'> '
-                .esc_html(($title !== '' ? $title : 'フォーム名未確認').'（ID: '.$id.'）').'</label></p>';
+                .checked(in_array($id, $selected, true) || in_array((string) $id, $selected, true), true, false)
+                .($notice !== '' ? ' aria-describedby="'.esc_attr($notice_id).'"' : '').'> '
+                .esc_html(($title !== '' ? $title : 'フォーム名未確認').'（ID: '.$id.'）').'</label>';
+            if ($notice !== '') {
+                echo '<br><span class="description" id="'.esc_attr($notice_id).'"><strong>保留：</strong> '.esc_html($notice).'</span>';
+            }
+            echo '</p>';
         }
         echo '</fieldset>';
         submit_button('対象フォームを保存', 'secondary');

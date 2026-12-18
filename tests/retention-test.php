@@ -22,7 +22,7 @@ function wp_die($message, $title, $args) { throw new RuntimeException($message, 
 function wp_safe_redirect($url) { throw new RuntimeException('redirect', 302); }
 function add_query_arg($key, $value, $url) { return $url.'&'.$key.'='.$value; }
 function add_settings_error(...$args) { $GLOBALS['invalid'] = true; }
-function apply_filters($key, $value) { return $GLOBALS['fixture_policy'] ?? $value; }
+function apply_filters($key, $value) { return $key === 'cfdb7_retention_policy' ? ($GLOBALS['fixture_policy'] ?? $value) : $value; }
 function current_datetime() { return new DateTimeImmutable('2026-11-01 12:00:00', new DateTimeZone('Asia/Tokyo')); }
 function current_time($format) { return '2026-11-01 12:00:00'; }
 function cfdb7_before_send_mail() {}
@@ -125,3 +125,26 @@ check(CFDB7_Retention::selected_forms() === array(), 'malformed stored scope sto
 $forms_available = false;
 unset($options[CFDB7_Retention::FORM_OPTION]);
 check(CFDB7_Retention::selected_forms() === array(), 'missing Contact Form 7 post type stops deletion');
+
+$forms_available = true;
+$fixture_policy = FixtureLimitedPolicy::class;
+final class FixtureLimitedPolicy {
+    public static $ids = array(11);
+    public static function supported_forms() { return self::$ids; }
+    public static function enabled() { return true; }
+    public static function description() { return ''; }
+}
+$options[CFDB7_Retention::OPTION] = 3;
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('22')),302), 'unsupported existing form can be explicitly saved');
+check(!CFDB7_Retention::enabled() && CFDB7_Retention::selected_forms() === array(), 'held-only selection cannot activate cleanup');
+ob_start(); CFDB7_Retention::page(); $html=ob_get_clean();
+check(strpos($html,'value="22" checked="checked" aria-describedby="cfdb7-form-note-22"') !== false
+    && strpos($html,'保留') !== false && strpos($html,'disabled') === false, 'held form is checked, editable and visibly explained');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11','22')),302)
+    && CFDB7_Retention::selected_forms() === array(11), 'mixed selection does not expand the deletion scope');
+FixtureLimitedPolicy::$ids = array(11,22);
+check(CFDB7_Retention::selected_forms() === array(11), 'allowlist change does not automatically promote a held choice');
+check(save_forms_fixture(array('forms_present'=>'1','form_ids'=>array('11','22')),302)
+    && CFDB7_Retention::selected_forms() === array(11,22), 'administrator can explicitly resave after approval');
+check(save_forms_fixture(array('forms_present'=>'1'),302)
+    && !CFDB7_Retention::enabled(), 'clear-all disables cleanup after mixed selections');

@@ -31,3 +31,7 @@ Run `php tests/retention-test.php` without WordPress. For the deletion integrati
 ## License
 
 GPL-2.0-or-later. Do not include site settings, credentials, backups, or form submissions in issues or patches.
+
+### フォームの選択と保留
+
+管理画面には公開済みの Contact Form 7 フォームをすべて表示します。サイト固有ポリシーで未承認のフォームも選んで保存できますが、保留として表示され、自動削除の対象にはなりません。ポリシー変更だけで保留が解除されることはなく、管理者がフォームを確認して再保存する必要があります。バックアップの対象範囲は変わりません。
