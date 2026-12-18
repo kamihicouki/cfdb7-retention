@@ -7,8 +7,10 @@
 .cfdb7-nav a { text-decoration: none; padding: 10px 4px; color: #3c434a; }
 .cfdb7-nav [aria-current] { border-bottom: 3px solid #2271b1; color: #135e96; font-weight: 600; }
 .cfdb7-period { padding: 14px 0; margin: 0; border: 0; border-bottom: 1px solid #c3c4c7; }
-.cfdb7-mode, .cfdb7-days { display: inline-block; margin: 4px 12px 4px 0; }
-.cfdb7-period input { width: 90px; margin-left: 10px; }
+.cfdb7-mode, .cfdb7-days { display: inline-flex; align-items: center; gap: 7px; margin: 4px 16px 4px 0; vertical-align: middle; }
+.cfdb7-period .cfdb7-mode input[type="radio"] { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; }
+.cfdb7-period .cfdb7-mode input[type="radio"]::before { width: 6px; height: 6px; margin: 4px; }
+.cfdb7-period #retention-days { width: 90px; margin: 0; }
 .cfdb7-period p { margin: 8px 0 0; color: #50575e; max-width: 72ch; }
 .cfdb7-list-title { margin-top: 12px; }
 .cfdb7-list-title h2 { font-size: 18px; margin: 10px 0; }

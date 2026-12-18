@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CFDB7 Retention
  * Description: CFDB7送信データの自動削除を設定し、バックアップと復元を行います。
- * Version: 1.4.0
+ * Version: 1.4.1
  * License: GPL-2.0-or-later
  * Requires PHP: 7.2
  * Requires at least: 5.3
@@ -22,8 +22,8 @@ final class CFDB7_Retention {
         });
         add_action('admin_enqueue_scripts', function ($screen) {
             if ($screen !== 'settings_page_cfdb7-retention') { return; }
-            wp_enqueue_style('cfdb7-retention-admin', plugins_url('assets/admin.css', __FILE__), array(), '1.4.0');
-            wp_enqueue_script('cfdb7-retention-admin', plugins_url('assets/admin.js', __FILE__), array(), '1.4.0', true);
+            wp_enqueue_style('cfdb7-retention-admin', plugins_url('assets/admin.css', __FILE__), array(), '1.4.1');
+            wp_enqueue_script('cfdb7-retention-admin', plugins_url('assets/admin.js', __FILE__), array(), '1.4.1', true);
         });
         add_action('admin_post_cfdb7_retention_forms', array(__CLASS__, 'save_forms'));
         add_action('init', function () {
