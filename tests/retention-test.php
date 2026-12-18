@@ -22,7 +22,7 @@ function wp_die($message, $title, $args) { throw new RuntimeException($message, 
 function wp_safe_redirect($url) { throw new RuntimeException('redirect', 302); }
 function add_query_arg($key, $value, $url) { return $url.'&'.$key.'='.$value; }
 function add_settings_error(...$args) { $GLOBALS['invalid'] = true; }
-function apply_filters($key, $value) { return $value; }
+function apply_filters($key, $value) { return $GLOBALS['fixture_policy'] ?? $value; }
 function current_datetime() { return new DateTimeImmutable('2026-11-01 12:00:00', new DateTimeZone('Asia/Tokyo')); }
 function current_time($format) { return '2026-11-01 12:00:00'; }
 function cfdb7_before_send_mail() {}
@@ -76,6 +76,22 @@ $admin = true;
 $nonce = true;
 $forms_available = true;
 check(CFDB7_Retention::selected_forms() === array(), 'missing scope never authorizes cleanup');
+final class FixtureOptInPolicy {
+    public static function supported_forms() { return array(11, 22); }
+    public static function default_forms($supported) { throw new RuntimeException('Legacy default must not be called'); }
+    public static function enabled() { return true; }
+}
+$fixture_policy = FixtureOptInPolicy::class;
+$options[CFDB7_Retention::OPTION] = 3;
+check(!CFDB7_Retention::enabled(), 'legacy policy cannot enable deletion without saved forms');
+$options[CFDB7_Retention::FORM_OPTION] = array(22);
+unset($options[CFDB7_Retention::OPTION]);
+check(!CFDB7_Retention::enabled(), 'saved forms alone cannot enable deletion');
+$options[CFDB7_Retention::OPTION] = true;
+check(!CFDB7_Retention::enabled(), 'invalid stored retention cannot enable deletion');
+$options[CFDB7_Retention::OPTION] = '3';
+check(CFDB7_Retention::enabled() && CFDB7_Retention::selected_forms() === array(22), 'server opt-in and both saved settings enable only the selected form');
+unset($fixture_policy, $options[CFDB7_Retention::FORM_OPTION], $options[CFDB7_Retention::OPTION]);
 $_SERVER['REQUEST_METHOD'] = 'POST';
 function save_forms_fixture($post, $code) {
     $_POST = $post;
